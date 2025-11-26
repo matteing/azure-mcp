@@ -21,26 +21,42 @@ public class WorkbooksService(ISubscriptionService _subscriptionService, ITenant
     private readonly ILogger<WorkbooksService> _logger = logger;
     private readonly ITenantService _tenantService = tenantService;
 
-    public async Task<List<WorkbookInfo>> ListWorkbooks(string subscriptionId, string resourceGroupName, WorkbookFilters? filters = null, RetryPolicyOptions? retryPolicy = null, string? tenant = null)
+    public async Task<List<WorkbookInfo>> ListWorkbooks(string subscription, string resourceGroupName, WorkbookFilters? filters = null, RetryPolicyOptions? retryPolicy = null, string? tenant = null)
     {
-        ValidateRequiredParameters(subscriptionId, resourceGroupName);
+        ValidateRequiredParameters(subscription, resourceGroupName);
 
         try
         {
-            var armClient = await CreateArmClientAsync(tenant, retryPolicy);
+            var subscriptionResource = await _subscriptionService.GetSubscription(subscription, tenant, retryPolicy) ?? throw new Exception($"Subscription '{subscription}' not found");
+            var subscriptionId = subscriptionResource.Data.SubscriptionId.ToString();
+            var tenantId = subscriptionResource.Data.TenantId.ToString();
 
-            var tenants = await _tenantService.GetTenants();
-            var currentTenant = tenants.FirstOrDefault() ?? throw new InvalidOperationException("No accessible tenants found");
+            // Validate that the resource group exists
+            var resourceGroup = await ValidateResourceGroupExists(subscriptionResource, resourceGroupName);
 
+            // Get the tenant client.
+            var currentTenant = (await _tenantService.GetTenants()).FirstOrDefault(t => t.Data.TenantId.ToString() == tenantId);
+
+            // Build the query.
             var queryText = BuildWorkbooksQuery(subscriptionId, resourceGroupName, filters);
             var query = new ResourceQueryContent(queryText);
+            _logger.LogInformation("Executing Resource Graph query: {QueryText}", queryText);
 
             var resources = await currentTenant.GetResourcesAsync(query);
+
+            _logger.LogInformation("Retrieved {Count} resources from Resource Graph query", resources.Value.Count);
 
             var workbooksInRg = new List<WorkbookInfo>();
 
             // The Resource Graph API returns data directly as a JSON array
             var resourceGraphData = resources.Value.Data;
+
+            // Handle null or empty response data
+            if (resourceGraphData == null)
+            {
+                return workbooksInRg; // Return empty list if no data
+            }
+
             using JsonDocument document = JsonDocument.Parse(resourceGraphData.ToStream());
             JsonElement resourcesArray = document.RootElement;
 
@@ -74,16 +90,18 @@ public class WorkbooksService(ISubscriptionService _subscriptionService, ITenant
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to list workbooks in resource group '{ResourceGroup}' for subscription '{Subscription}'", resourceGroupName, subscriptionId);
+            _logger.LogError(ex, "Failed to list workbooks in resource group '{ResourceGroup}' for subscription '{Subscription}'", resourceGroupName, subscription);
             throw new Exception($"Failed to list workbooks: {ex.Message}", ex);
         }
     }
 
     public async Task<WorkbookInfo?> GetWorkbook(string workbookId, RetryPolicyOptions? retryPolicy = null, string? tenant = null)
     {
-        if (string.IsNullOrEmpty(workbookId))
+        ValidateRequiredParameters(workbookId);
+
+        if (!ResourceIdentifier.TryParse(workbookId, out var resourceId))
         {
-            _logger.LogWarning("Null or empty workbook ID provided");
+            _logger.LogWarning("Workbook ID is not a valid resource ID: {WorkbookId}", workbookId);
             return null;
         }
 
@@ -132,11 +150,7 @@ public class WorkbooksService(ISubscriptionService _subscriptionService, ITenant
 
     public async Task<WorkbookInfo?> UpdateWorkbook(string workbookId, string? displayName = null, string? serializedContent = null, RetryPolicyOptions? retryPolicy = null, string? tenant = null)
     {
-        if (string.IsNullOrEmpty(workbookId))
-        {
-            _logger.LogWarning("Null or empty workbook ID provided");
-            return null;
-        }
+        ValidateRequiredParameters(workbookId);
 
         try
         {
@@ -200,23 +214,18 @@ public class WorkbooksService(ISubscriptionService _subscriptionService, ITenant
         }
     }
 
-    public async Task<WorkbookInfo?> CreateWorkbook(string subscriptionId, string resourceGroupName, string displayName, string serializedData, string sourceId, RetryPolicyOptions? retryPolicy = null, string? tenant = null)
+    public async Task<WorkbookInfo?> CreateWorkbook(string subscription, string resourceGroupName, string displayName, string serializedData, string sourceId, RetryPolicyOptions? retryPolicy = null, string? tenant = null)
     {
-        ValidateRequiredParameters(subscriptionId, resourceGroupName, displayName, serializedData, sourceId);
+        ValidateRequiredParameters(subscription, resourceGroupName, displayName, serializedData, sourceId);
 
         try
         {
             // Get the subscription resource
-            var subscriptionResource = await _subscriptionService.GetSubscription(subscriptionId, tenant, retryPolicy) ?? throw new Exception($"Subscription '{subscriptionId}' not found");
-            // Get the resource group
-            var resourceGroupResource = await subscriptionResource.GetResourceGroups().GetAsync(resourceGroupName);
-            if (resourceGroupResource?.Value == null)
-            {
-                throw new Exception($"Resource group '{resourceGroupName}' not found in subscription '{subscriptionId}'");
-            }
+            var subscriptionResource = await _subscriptionService.GetSubscription(subscription, tenant, retryPolicy) ?? throw new Exception($"Subscription '{subscription}' not found");
 
-            // Create the workbook data
-            var workbookData = new ApplicationInsightsWorkbookData(resourceGroupResource.Value.Data.Location)
+            // Validate that the resource group exists and get it
+            var resourceGroup = await ValidateResourceGroupExists(subscriptionResource, resourceGroupName);            // Create the workbook data
+            var workbookData = new ApplicationInsightsWorkbookData(resourceGroup.Data.Location)
             {
                 DisplayName = displayName,
                 SerializedData = serializedData,
@@ -230,7 +239,7 @@ public class WorkbooksService(ISubscriptionService _subscriptionService, ITenant
             var workbookName = Guid.NewGuid().ToString();
 
             // Create the workbook
-            var workbookCollection = resourceGroupResource.Value.GetApplicationInsightsWorkbooks();
+            var workbookCollection = resourceGroup.GetApplicationInsightsWorkbooks();
             var createOperation = await workbookCollection.CreateOrUpdateAsync(Azure.WaitUntil.Completed, workbookName, workbookData);
             var createdWorkbook = createOperation.Value;
 
@@ -281,6 +290,21 @@ public class WorkbooksService(ISubscriptionService _subscriptionService, ITenant
             _logger.LogError(ex, "Error deleting workbook with ID: {WorkbookId}", workbookId);
             throw new Exception($"Failed to delete workbook: {ex.Message}", ex);
         }
+    }
+
+    /// <summary>
+    /// Validates that a resource group exists in the given subscription and returns it.
+    /// Throws an InvalidOperationException if the resource group is not found.
+    /// </summary>
+    private static async Task<Azure.ResourceManager.Resources.ResourceGroupResource> ValidateResourceGroupExists(Azure.ResourceManager.Resources.SubscriptionResource subscriptionResource, string resourceGroupName)
+    {
+        var resourceGroup = await subscriptionResource.GetResourceGroupAsync(resourceGroupName);
+        // print the value of resourceGroup
+        if (resourceGroup?.Value == null)
+        {
+            throw new InvalidOperationException($"Resource group {resourceGroupName} does not exist.");
+        }
+        return resourceGroup.Value;
     }
 
     /// <summary>

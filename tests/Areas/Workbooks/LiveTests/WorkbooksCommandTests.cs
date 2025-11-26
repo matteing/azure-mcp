@@ -58,6 +58,40 @@ public class WorkbooksCommandTests(LiveTestFixture fixture, ITestOutputHelper ou
 
     [Fact]
     [Trait("Category", "Live")]
+    public async Task Should_list_workbooks_with_subscription_name()
+    {
+        // Test with subscription ID first to establish baseline
+        var resultWithId = await CallToolAsync(
+            "azmcp_workbooks_list",
+            new()
+            {
+                { "subscription", Settings.SubscriptionId },
+                { "resource-group", Settings.ResourceGroupName }
+            });
+
+        var workbooksWithId = resultWithId.AssertProperty("Workbooks");
+        Assert.Equal(JsonValueKind.Array, workbooksWithId.ValueKind);
+        var workbooksWithIdArray = workbooksWithId.EnumerateArray().ToArray();
+
+        // Test with subscription name
+        var resultWithName = await CallToolAsync(
+            "azmcp_workbooks_list",
+            new()
+            {
+                { "subscription", Settings.SubscriptionName },
+                { "resource-group", Settings.ResourceGroupName }
+            });
+
+        var workbooksWithName = resultWithName.AssertProperty("Workbooks");
+        Assert.Equal(JsonValueKind.Array, workbooksWithName.ValueKind);
+        var workbooksWithNameArray = workbooksWithName.EnumerateArray().ToArray();
+
+        // Both calls should return the same number of workbooks
+        Assert.Equal(workbooksWithIdArray.Length, workbooksWithNameArray.Length);
+    }
+
+    [Fact]
+    [Trait("Category", "Live")]
     public async Task Should_show_workbook_details()
     {
         // First get the list of workbooks to find a valid ID
